@@ -1,6 +1,7 @@
 import base64
 import json
 from datetime import date
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -11,6 +12,7 @@ from metrics_report.periods import Period
 from metrics_report.store import Store
 
 BASE = "https://x.atlassian.net/wiki"
+SPACE_IDS = {"S": "11", "TS": "22"}
 
 
 class Resp:
@@ -40,14 +42,23 @@ class FakeOpener:
         self.reqs.append(req)
         links = lambda i: {"base": BASE, "webui": f"/spaces/S/pages/{i}"}
         list_links = lambda i: {"webui": f"/spaces/S/pages/{i}"}
+        url = urlsplit(req.full_url)
+        qs = parse_qs(url.query)
+
+        # v1 (/rest/api) answers 410 Gone, so only v2 paths are served
+        if url.path == "/wiki/api/v2/spaces":
+            sid = SPACE_IDS.get(qs["keys"][0])
+            return Resp({"results": [{"id": sid}] if sid else []})
+        assert url.path == "/wiki/api/v2/pages"
+
         if req.get_method() == "POST":
             body = json.loads(req.data)
             pid = str(100 + len(self.pages))
             self.pages[body["title"]] = pid
             return Resp({"id": pid, "_links": links(pid)})
-        title = req.full_url.split("title=")[1].split("&")[0]
-        from urllib.parse import unquote_plus
-        pid = self.pages.get(unquote_plus(title))
+        assert qs["space-id"][0] in SPACE_IDS.values()
+        assert qs["status"] == ["current"]
+        pid = self.pages.get(qs["title"][0])
         res = [{"id": pid, "_links": list_links(pid)}] if pid else []
         return Resp({"results": res, "_links": {"base": BASE}})
 
@@ -69,19 +80,20 @@ def test_create_page_payload():
     op = FakeOpener()
     pid, url = _client(op).create_page("S", "제목", "<p>x</p>", "9")
     body = op.posts()[0]
-    assert body["space"] == {"key": "S"}
+    assert body["spaceId"] == "11"
+    assert body["status"] == "current"
     assert body["title"] == "제목"
-    assert body["body"]["storage"] == {"value": "<p>x</p>", "representation": "storage"}
-    assert body["ancestors"] == [{"id": "9"}]
+    assert body["body"] == {"value": "<p>x</p>", "representation": "storage"}
+    assert body["parentId"] == "9"
     auth = op.reqs[0].get_header("Authorization")
     assert auth == "Basic " + base64.b64encode(b"e@x.com:tok").decode()
     assert url.endswith(f"/pages/{pid}")
 
 
-def test_create_page_without_parent_has_no_ancestors():
+def test_create_page_without_parent_has_no_parent_id():
     op = FakeOpener()
     _client(op).create_page("S", "t", "b", None)
-    assert "ancestors" not in op.posts()[0]
+    assert "parentId" not in op.posts()[0]
 
 
 def test_ensure_parents_creates_missing_only():
@@ -89,7 +101,7 @@ def test_ensure_parents_creates_missing_only():
     ids = _client(op).ensure_parents("S", None, "<p>g</p>")
     assert ids["root"] == "1"
     assert [p["title"] for p in op.posts()] == ["📊 주간 리포트", "📊 월간 리포트"]
-    assert all(p["ancestors"] == [{"id": "1"}] for p in op.posts())
+    assert all(p["parentId"] == "1" for p in op.posts())
 
 
 # --- publish ---
@@ -162,25 +174,30 @@ def test_requests_use_timeout():
     c = _client(op)
     c.find_page("S", "t")
     c.create_page("S", "t", "b", None)
-    assert op.timeouts == [60, 60]
+    assert op.timeouts == [60, 60, 60]  # space lookup is cached
+
+
+def test_unknown_space_raises():
+    with pytest.raises(ValueError, match="space not found: NOPE"):
+        _client(FakeOpener()).find_page("NOPE", "t")
 
 
 def _spaces(op):
-    return [json.loads(r.data)["space"]["key"] for r in op.reqs if r.get_method() == "POST"]
+    return [json.loads(r.data)["spaceId"] for r in op.reqs if r.get_method() == "POST"]
 
 
 def test_test_target_uses_test_space_and_parent(settings, store):
     op = FakeOpener()
     publish(_report(), settings, store, _client(op), SlackTarget.TEST, lambda u, b: None)
-    assert set(_spaces(op)) == {"TS"}
-    assert op.posts()[0]["ancestors"] == [{"id": "TP"}]  # root under test parent
+    assert set(_spaces(op)) == {SPACE_IDS["TS"]}
+    assert op.posts()[0]["parentId"] == "TP"  # root under test parent
 
 
 def test_prod_target_uses_prod_space_and_parent(settings, store):
     op = FakeOpener()
     publish(_report(), settings, store, _client(op), SlackTarget.PROD, lambda u, b: None)
-    assert set(_spaces(op)) == {"S"}
-    assert op.posts()[0]["ancestors"] == [{"id": "P"}]
+    assert set(_spaces(op)) == {SPACE_IDS["S"]}
+    assert op.posts()[0]["parentId"] == "P"
 
 
 def test_alert_escapes_reason(settings):

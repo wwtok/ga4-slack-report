@@ -1,4 +1,4 @@
-"""Confluence REST v1 client and report publishing."""
+"""Confluence REST v2 client and report publishing."""
 from __future__ import annotations
 
 import base64
@@ -18,6 +18,7 @@ ROOT_TITLE = "📊 지표 리포트"
 WEEKLY_TITLE = "📊 주간 리포트"
 MONTHLY_TITLE = "📊 월간 리포트"
 HTTP_TIMEOUT_SEC = 60
+PAGE_STATUS = "current"
 JOB_PUBLISH = "publish"
 STATUS_FAILED = "failed"
 
@@ -29,6 +30,7 @@ class ConfluenceClient:
         self._opener = lambda req: opener(req, timeout=HTTP_TIMEOUT_SEC)
         cred = base64.b64encode(f"{email}:{api_token}".encode()).decode()
         self._headers = {"Authorization": f"Basic {cred}", "Content-Type": "application/json"}
+        self._space_ids: dict[str, str] = {}
 
     def _call(self, req: urllib.request.Request) -> dict:
         with self._opener(req) as resp:
@@ -39,10 +41,26 @@ class ConfluenceClient:
         # list responses carry `base` at top level, single-page responses per page
         return (base or page)["_links"]["base"] + page["_links"]["webui"]
 
+    def _get(self, resource: str, params: dict) -> dict:
+        qs = urllib.parse.urlencode(params)
+        return self._call(
+            urllib.request.Request(f"{self._base}/api/v2/{resource}?{qs}", headers=self._headers)
+        )
+
+    def _space_id(self, space_key: str) -> str:
+        # v2 addresses spaces by id, config holds keys
+        if space_key not in self._space_ids:
+            results = self._get("spaces", {"keys": space_key})["results"]
+            if not results:
+                raise ValueError(f"space not found: {space_key}")
+            self._space_ids[space_key] = results[0]["id"]
+        return self._space_ids[space_key]
+
     def _find(self, space_key: str, title: str) -> tuple[str, str] | None:
-        qs = urllib.parse.urlencode({"spaceKey": space_key, "title": title, "expand": ""})
-        req = urllib.request.Request(f"{self._base}/rest/api/content?{qs}", headers=self._headers)
-        resp = self._call(req)
+        resp = self._get(
+            "pages",
+            {"space-id": self._space_id(space_key), "title": title, "status": PAGE_STATUS},
+        )
         results = resp["results"]
         return (results[0]["id"], self._url(results[0], resp)) if results else None
 
@@ -54,15 +72,15 @@ class ConfluenceClient:
         self, space_key: str, title: str, body_storage: str, parent_id: str | None
     ) -> tuple[str, str]:
         payload = {
-            "type": "page",
+            "spaceId": self._space_id(space_key),
+            "status": PAGE_STATUS,
             "title": title,
-            "space": {"key": space_key},
-            "body": {"storage": {"value": body_storage, "representation": "storage"}},
+            "body": {"value": body_storage, "representation": "storage"},
         }
         if parent_id:
-            payload["ancestors"] = [{"id": parent_id}]
+            payload["parentId"] = parent_id
         req = urllib.request.Request(
-            f"{self._base}/rest/api/content",
+            f"{self._base}/api/v2/pages",
             data=json.dumps(payload).encode(),
             headers=self._headers,
             method="POST",
